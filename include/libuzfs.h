@@ -248,8 +248,12 @@ extern int libuzfs_dentry_create(libuzfs_inode_handle_t *ihp,
 extern int libuzfs_dentry_delete(libuzfs_inode_handle_t *ihp,
     const char *name, uint64_t *txg);
 
+/*
+ * Pass NULL to omit the stored name. A short realname buffer returns ERANGE.
+ */
 extern int libuzfs_dentry_lookup(libuzfs_inode_handle_t *ihp,
-    const char *name, uint64_t *value);
+    const char *name, uint64_t *value, boolean_t case_sensitive,
+    char *realname, size_t realname_size);
 
 typedef int (*dir_emit_func_t)(void *arg, uint64_t whence,
     const char *name, uint64_t value);

@@ -58,6 +58,7 @@
 #include <sys/zfs_vfsops.h>
 #include <sys/zfs_ioctl_impl.h>
 #include <sys/sa_impl.h>
+#include <sys/u8_textprep.h>
 
 #include "atomic.h"
 #include "libuzfs.h"
@@ -1629,12 +1630,12 @@ libuzfs_create_inode_with_type_impl(libuzfs_dataset_handle_t *dhp,
 	} else if (type == INODE_DIR) {
 		if (claiming) {
 			ASSERT(*obj != 0);
-			VERIFY0(zap_create_claim_dnsize(os, *obj,
-			    DMU_OT_DIRECTORY_CONTENTS, DMU_OT_SA,
+			VERIFY0(zap_create_claim_norm_dnsize(os, *obj,
+			    U8_TEXTPREP_TOUPPER, DMU_OT_DIRECTORY_CONTENTS, DMU_OT_SA,
 			    bonuslen, dnodesize, tx));
 			VERIFY0(dnode_hold(os, *obj, FTAG, &dn));
 		} else {
-			*obj = zap_create_impl(os, 0, 0,
+			*obj = zap_create_impl(os, U8_TEXTPREP_TOUPPER, 0,
 			    DMU_OT_DIRECTORY_CONTENTS,
 			    0, 0, DMU_OT_SA,
 			    bonuslen, dnodesize, &dn, FTAG, tx);
@@ -2536,12 +2537,24 @@ libuzfs_dentry_delete(libuzfs_inode_handle_t *dihp,
 
 int
 libuzfs_dentry_lookup(libuzfs_inode_handle_t *dihp,
-    const char *name, uint64_t *value)
+    const char *name, uint64_t *value, boolean_t case_sensitive,
+    char *realname, size_t realname_size)
 {
+	char namebuf[ZAP_MAXNAMELEN];
+	char *matched_name = realname;
+	if (realname != NULL && realname_size < sizeof (namebuf))
+		matched_name = namebuf;
+
+	matchtype_t mt = case_sensitive ? 0 : MT_NORMALIZE;
 	dmu_buf_impl_t *db = (dmu_buf_impl_t *)sa_get_db(dihp->sa_hdl);
 	DB_DNODE_ENTER(db);
-	int err = zap_lookup_by_dnode(DB_DNODE(db), name, 8, 1, value);
+	int err = zap_lookup_norm_by_dnode(DB_DNODE(db), name, 8, 1, value,
+	    mt, matched_name, matched_name != NULL ? sizeof (namebuf) : 0, NULL);
 	DB_DNODE_EXIT(db);
+
+	if (err == 0 && matched_name == namebuf &&
+	    strlcpy(realname, namebuf, realname_size) >= realname_size)
+		return (SET_ERROR(ERANGE));
 	return (err);
 }
 
