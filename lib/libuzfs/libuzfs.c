@@ -316,7 +316,9 @@ libuzfs_inode_handle_rele(libuzfs_inode_handle_t *ihp)
 	uzfs_holds_t *holds = &ihp->dhp->holds;
 	uzfs_hold_handle_t *uhh = uzfs_holds_enter(holds, ihp->ino);
 	if (--ihp->rc <= 0) {
-		sa_handle_destroy(ihp->sa_hdl);
+		if (ihp->sa_hdl != NULL) {
+			sa_handle_destroy(ihp->sa_hdl);
+		}
 		if (ihp->is_data_inode) {
 			zfs_rangelock_fini(&ihp->rl);
 		}
@@ -2325,6 +2327,12 @@ libuzfs_inode_delete(libuzfs_inode_handle_t *ihp,
 		if (inode_type == INODE_DATA_OBJ) {
 			libuzfs_log_remove(dhp->zilog, tx, ino);
 		}
+
+		uzfs_holds_t *holds = &ihp->dhp->holds;
+		uzfs_hold_handle_t *uhh = uzfs_holds_enter(holds, ihp->ino);
+		sa_handle_destroy(ihp->sa_hdl);
+		ihp->sa_hdl = NULL;
+		uzfs_holds_exit(holds, uhh);
 
 		dmu_tx_commit(tx);
 	} else {
