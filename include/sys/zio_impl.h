@@ -151,7 +151,15 @@ enum zio_stage {
 	ZIO_STAGE_DONE			= 1 << 24	/* RWFCI */
 };
 
-#define	ZIO_PIPELINE_STAGES	25
+#define	ZIO_PIPELINE_STAGES		25
+
+/* Metric IDs. Keep queue waits in zio_taskq_type_t order. */
+#define	ZIO_STAGE_AIO_SUBMIT_TO_COMPLETE	25
+#define	ZIO_STAGE_AIO_COMPLETION		26
+#define	ZIO_STAGE_TASKQ_ISSUE_WAIT		27
+#define	ZIO_STAGE_TASKQ_ISSUE_HIGH_WAIT		28
+#define	ZIO_STAGE_TASKQ_INTERRUPT_WAIT		29
+#define	ZIO_STAGE_TASKQ_INTERRUPT_HIGH_WAIT	30
 
 #define	ZIO_INTERLOCK_STAGES			\
 	(ZIO_STAGE_READY |			\

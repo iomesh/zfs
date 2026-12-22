@@ -143,15 +143,22 @@ static inline void __zio_execute(zio_t *zio);
 
 static void zio_taskq_dispatch(zio_t *, zio_taskq_type_t, boolean_t);
 
-static inline boolean_t
-zio_need_record_stage(zio_t *zio)
+extern stat_ops_t stat_ops;
+
+void
+zio_record_stage(zio_t *zio, int cur_stage, hrtime_t now)
 {
-	return ((zio->io_type == ZIO_TYPE_READ ||
-	    zio->io_type == ZIO_TYPE_WRITE) &&
-	    zio->io_spa != NULL &&
-	    zio->io_spa->metrics &&
-	    (zio->io_orig_pipeline == ZIO_READ_PIPELINE ||
-	    zio->io_orig_pipeline == ZIO_WRITE_PIPELINE));
+	if (!zio->io_record_stage)
+		return;
+	if (cur_stage >= 0 && cur_stage == zio->io_last_stage)
+		return;
+
+	stat_ops.record_zio(zio->io_spa->metrics,
+	    now - zio->io_last_start, zio->io_last_stage, cur_stage,
+	    zio->io_type == ZIO_TYPE_READ);
+	zio->io_last_start = now;
+	if (cur_stage >= 0)
+		zio->io_last_stage = cur_stage;
 }
 
 void
@@ -892,8 +899,18 @@ zio_create(zio_t *pio, spa_t *spa, uint64_t txg, const blkptr_t *bp,
 	zio->io_orig_stage = zio->io_stage = stage;
 	zio->io_orig_pipeline = zio->io_pipeline = pipeline;
 	zio->io_pipeline_trace = ZIO_STAGE_OPEN;
-	if (zio_need_record_stage(zio)) {
-		zio->io_stage_start[0] = gethrtime();
+	zio->io_record_stage =
+	    (type == ZIO_TYPE_READ || type == ZIO_TYPE_WRITE) &&
+	    spa != NULL && spa->metrics != NULL &&
+	    (pipeline == ZIO_READ_PIPELINE || pipeline == ZIO_WRITE_PIPELINE ||
+	    (vd != NULL && vd->vdev_ops != NULL &&
+	    strcmp(vd->vdev_ops->vdev_op_type, VDEV_TYPE_AIO_FILE) == 0));
+	zio->io_last_stage = 0;
+	zio->io_taskq_stage = 0;
+	zio->io_last_start = gethrtime();
+	if (zio->io_record_stage) {
+		stat_ops.record_zio(zio->io_spa->metrics, 0, -1, 0,
+		    zio->io_type == ZIO_TYPE_READ);
 	}
 
 	zio->io_state[ZIO_WAIT_READY] = (stage >= ZIO_STAGE_READY);
@@ -1935,6 +1952,12 @@ zio_taskq_dispatch(zio_t *zio, zio_taskq_type_t q, boolean_t cutinline)
 	 * to dispatch the zio to another taskq at the same time.
 	 */
 	ASSERT(taskq_empty_ent(&zio->io_tqent));
+	if (zio->io_record_stage) {
+		zio->io_taskq_stage = ZIO_STAGE_TASKQ_ISSUE_WAIT + q;
+		zio->io_taskq_inqueue = gethrtime();
+		stat_ops.record_zio(zio->io_spa->metrics, 0, -1, zio->io_taskq_stage,
+		    zio->io_type == ZIO_TYPE_READ);
+	}
 	spa_taskq_dispatch_ent(spa, t, q, zio_execute, zio, flags,
 	    &zio->io_tqent);
 }
@@ -2189,6 +2212,16 @@ __zio_execute(zio_t *zio)
 {
 	ASSERT3U(zio->io_queued_timestamp, >, 0);
 
+	if (zio->io_taskq_stage != 0) {
+		int taskq_stage = zio->io_taskq_stage;
+		zio->io_taskq_stage = 0;
+		int64_t cost = gethrtime() - zio->io_taskq_inqueue;
+		zio->io_taskq_inqueue = 0;
+		stat_ops.record_zio(zio->io_spa->metrics, cost,
+		    taskq_stage, -1, zio->io_type == ZIO_TYPE_READ);
+		zio->io_last_start += cost;
+	}
+
 	while (zio->io_stage < ZIO_STAGE_DONE) {
 		enum zio_stage pipeline = zio->io_pipeline;
 		enum zio_stage stage = zio->io_stage;
@@ -2237,9 +2270,7 @@ __zio_execute(zio_t *zio)
 		zio->io_pipeline_trace |= zio->io_stage;
 
 		int idx = highbit64(stage) - 1;
-		if (zio_need_record_stage(zio)) {
-			zio->io_stage_start[idx] = gethrtime();
-		}
+		zio_record_stage(zio, idx, gethrtime());
 		/*
 		 * The zio pipeline stage returns the next zio to execute
 		 * (typically the same as this one), or NULL if we should
@@ -2351,6 +2382,15 @@ zio_reexecute(void *arg)
 	ASSERT(pio->io_orig_stage == ZIO_STAGE_OPEN);
 	ASSERT(pio->io_gang_leader == NULL);
 	ASSERT(pio->io_gang_tree == NULL);
+
+	hrtime_t now = gethrtime();
+	zio_record_stage(pio, -1, now);
+	pio->io_last_stage = 0;
+	pio->io_taskq_stage = 0;
+	pio->io_last_start = now;
+	if (pio->io_record_stage)
+		stat_ops.record_zio(pio->io_spa->metrics, 0, -1, 0,
+		    pio->io_type == ZIO_TYPE_READ);
 
 	pio->io_flags = pio->io_orig_flags;
 	pio->io_stage = pio->io_orig_stage;
@@ -4537,8 +4577,6 @@ zio_dva_throttle_done(zio_t *zio)
 	zio_allocate_dispatch(zio->io_spa, pio->io_allocator);
 }
 
-extern stat_ops_t stat_ops;
-
 static zio_t *
 zio_done(zio_t *zio)
 {
@@ -4894,10 +4932,7 @@ zio_done(zio_t *zio)
 		zio_notify_parent(pio, zio, ZIO_WAIT_DONE, &next_to_execute);
 	}
 
-	if (zio_need_record_stage(zio)) {
-		stat_ops.record_zio(zio->io_spa->metrics,
-		    zio->io_stage_start, zio->io_type == ZIO_TYPE_READ);
-	}
+	zio_record_stage(zio, -1, gethrtime());
 
 	if (zio->io_waiter != NULL) {
 		mutex_enter(&zio->io_lock);
