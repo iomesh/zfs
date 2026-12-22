@@ -165,7 +165,7 @@ typedef void kstat_install_func_t(const char *, void *, int);
 typedef void kstat_uninstall_func_t(const char *);
 typedef void backtrace_func_t(void);
 typedef void record_txg_delay_func_t(const void *, int, uint64_t);
-typedef void record_zio_func_t(const void *, const int64_t *, int);
+typedef void record_zio_func_t(const void *, int64_t, int, int, int);
 
 typedef struct stat_ops {
 	print_log_func_t	*print_log;

@@ -87,6 +87,7 @@ static void
 aio_done(void *arg, int64_t res)
 {
 	zio_t *zio = arg;
+	zio_record_stage(zio, ZIO_STAGE_AIO_COMPLETION, gethrtime());
 	if (zio->io_type == ZIO_TYPE_READ) {
 		abd_return_buf_copy(zio->io_abd,
 		    zio->buf, zio->io_size);
@@ -118,6 +119,7 @@ static int
 init_io_args(void *arg, uint64_t *off, char **buf, size_t *len)
 {
 	zio_t *zio = arg;
+	zio_record_stage(zio, ZIO_STAGE_AIO_SUBMIT_TO_COMPLETE, gethrtime());
 	*off = zio->io_offset;
 	*len = zio->io_size;
 	switch (zio->io_type) {
