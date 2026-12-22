@@ -482,8 +482,11 @@ struct zio {
 	metaslab_class_t *io_metaslab_class;	/* dva throttle class */
 
 	uint64_t	io_offset;
-	/* time each io stage start */
-	int64_t		io_stage_start[ZIO_PIPELINE_STAGES];
+	int		io_taskq_stage;
+	int		io_last_stage;
+	boolean_t	io_record_stage;
+	hrtime_t	io_taskq_inqueue;
+	hrtime_t	io_last_start;
 	hrtime_t	io_timestamp;	/* submitted at */
 	hrtime_t	io_queued_timestamp;
 	hrtime_t	io_target_timestamp;
@@ -529,6 +532,8 @@ struct zio {
 	void		*buf;
 	void		*next;
 };
+
+extern void zio_record_stage(zio_t *, int, hrtime_t);
 
 enum blk_verify_flag {
 	BLK_VERIFY_ONLY,
