@@ -1171,6 +1171,7 @@ libuzfs_zpool_create(const char *zpool, const char *path)
 	nvlist_t *props = fnvlist_alloc();
 	fnvlist_add_uint64(props, zpool_prop_to_name(ZPOOL_PROP_FAILUREMODE),
 	    ZIO_FAILURE_MODE_PANIC);
+	fnvlist_add_uint64(props, "feature@lz4_compress", 0);
 	err = spa_create(zpool, nvroot, props, NULL, NULL);
 	fnvlist_free(props);
 	if (err) {
@@ -1387,6 +1388,7 @@ libuzfs_objset_create_cb(objset_t *os, void *arg, cred_t *cr, dmu_tx_t *tx)
 {
 	spa_feature_enable(os->os_spa, SPA_FEATURE_LARGE_BLOCKS, tx);
 	spa_feature_enable(os->os_spa, SPA_FEATURE_LARGE_DNODE, tx);
+	spa_feature_enable(os->os_spa, SPA_FEATURE_LZ4_COMPRESS, tx);
 
 	VERIFY0(zap_create_claim(os, MASTER_NODE_OBJ, DMU_OT_MASTER_NODE,
 	    DMU_OT_NONE, 0, tx));
@@ -1495,16 +1497,40 @@ libuzfs_dataset_open(const char *dsname, int *err, uint32_t dnodesize,
 
 	*err = libuzfs_dmu_objset_own(dsname, DMU_OST_ZFS, B_FALSE, B_TRUE,
 	    dhp, &os);
-	if (*err) {
-		umem_free(dhp, sizeof (libuzfs_dataset_handle_t));
-		return (NULL);
+	if (*err != 0)
+		goto fail;
+
+	/* Upgrade older pools once, before replay can write indirect blocks. */
+	if (!spa_feature_is_active(os->os_spa, SPA_FEATURE_LZ4_COMPRESS)) {
+		nvlist_t *props = fnvlist_alloc();
+		fnvlist_add_uint64(props, "feature@lz4_compress", 0);
+		*err = spa_prop_set(os->os_spa, props);
+		fnvlist_free(props);
+		if (*err != 0)
+			goto disown;
 	}
+
+	/* Disable data checksums before replay. Metadata stays checksummed. */
+	if (os->os_checksum != ZIO_CHECKSUM_OFF) {
+		*err = dsl_prop_set_int(dsname,
+		    zfs_prop_to_name(ZFS_PROP_CHECKSUM), ZPROP_SRC_LOCAL,
+		    ZIO_CHECKSUM_OFF);
+		if (*err != 0)
+			goto disown;
+	}
+	ASSERT3U(os->os_checksum, ==, ZIO_CHECKSUM_OFF);
 
 	os->os_spa->metrics = metrics;
 
 	libuzfs_dhp_init(dhp, os, dnodesize);
 
 	return (dhp);
+
+disown:
+	dmu_objset_disown(os, B_TRUE, dhp);
+fail:
+	umem_free(dhp, sizeof (libuzfs_dataset_handle_t));
+	return (NULL);
 }
 
 void
@@ -1602,6 +1628,13 @@ libuzfs_create_inode_with_type_impl(libuzfs_dataset_handle_t *dhp,
 
 	dnode_t *dn = NULL;
 	if (type == INODE_FILE || type == INODE_DATA_OBJ) {
+		int ibs = 0;
+		if (type == INODE_DATA_OBJ) {
+			/* For a power of two, highbit64(n) is log2(2 * n). */
+			ibs = highbit64(dhp->max_blksz);
+			ibs = MIN(MAX(ibs, DN_MIN_INDBLKSHIFT),
+			    DN_MAX_INDBLKSHIFT);
+		}
 		if (claiming) {
 			ASSERT(*obj != 0);
 			VERIFY0(dmu_object_claim_dnsize(os, *obj,
@@ -1611,11 +1644,12 @@ libuzfs_create_inode_with_type_impl(libuzfs_dataset_handle_t *dhp,
 		} else {
 			*obj = dmu_object_alloc_hold(os,
 			    DMU_OT_PLAIN_FILE_CONTENTS,
-			    0, 0, DMU_OT_SA,
+			    0, ibs, DMU_OT_SA,
 			    bonuslen, dnodesize, &dn, FTAG, tx);
 		}
 		if (type == INODE_DATA_OBJ) {
-			VERIFY0(dnode_set_blksz(dn, 0, 0, tx));
+			/* Claim uses the default indirect block size. */
+			VERIFY0(dnode_set_blksz(dn, 0, ibs, tx));
 			if (!claiming) {
 				libuzfs_log_create(dhp->zilog, tx, *obj);
 			}
