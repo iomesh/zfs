@@ -64,6 +64,9 @@ struct libuzfs_inode_handle {
 	uint64_t gen;
 	boolean_t is_data_inode;
 
+	/* Serialize reserved and KV attribute updates against multi-step reads. */
+	krwlock_t attr_lock;
+
 	// these attributes is only valid when is_data_inode is true
 	uint64_t u_size;
 	uint32_t u_blksz;

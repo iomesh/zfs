@@ -243,6 +243,7 @@ libuzfs_inode_handle_init(libuzfs_inode_handle_t *ihp,
 	sa_attr_type_t *attr_tbl = dhp->uzfs_attr_table;
 	ihp->ino = ino;
 	ihp->rc = 1;
+	rw_init(&ihp->attr_lock, NULL, RW_DEFAULT, NULL);
 	ihp->gen = gen;
 	ihp->is_data_inode = is_data_inode;
 
@@ -333,6 +334,7 @@ libuzfs_inode_handle_rele(libuzfs_inode_handle_t *ihp)
 		if (ihp->is_data_inode) {
 			zfs_rangelock_fini(&ihp->rl);
 		}
+		rw_destroy(&ihp->attr_lock);
 		umem_free(ihp, sizeof (libuzfs_inode_handle_t));
 	}
 
@@ -1681,6 +1683,7 @@ libuzfs_create_inode_with_type_impl(libuzfs_dataset_handle_t *dhp,
 	ihp->dhp = dhp;
 	ihp->ino = *obj;
 	ihp->rc = 1;
+	rw_init(&ihp->attr_lock, NULL, RW_DEFAULT, NULL);
 	ihp->gen = gen;
 	ihp->is_data_inode = type == INODE_DATA_OBJ;
 	if (ihp->is_data_inode) {
