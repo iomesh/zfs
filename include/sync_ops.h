@@ -132,6 +132,9 @@ typedef struct thread_ops {
 	uthread_join_func_t	*uthread_join;
 } thread_ops_t;
 
+/* The caller only waits for the queue to drain, never for this task by ID. */
+#define	UZFS_TASKQ_NO_ID	(1u << 31)
+
 typedef void *taskq_create_func_t(const char *, int);
 typedef uint64_t taskq_dispatch_func_t(const void *,
     void (*)(void *), void *, uint32_t);
