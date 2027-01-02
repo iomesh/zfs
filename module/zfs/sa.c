@@ -309,45 +309,60 @@ sa_get_spill(sa_handle_t *hdl)
 	return (rc);
 }
 
+/*
+ * Predict whether an SA update needs a spill hold before tx assignment.
+ * Adding an attribute may also require a new layout, so reserve for growth
+ * whenever the attribute is absent from the bonus buffer.
+ */
 boolean_t
 sa_attr_would_spill(sa_handle_t *hdl, sa_attr_type_t attr_type, int size)
 {
-	if (sa_get_spill(hdl) != ENOENT) {
-		return (B_TRUE);
-	}
-
 	sa_os_t *sa = hdl->sa_os->os_sa;
+	boolean_t spill = B_TRUE;
 
+	mutex_enter(&hdl->sa_lock);
+	sa_idx_tab_t *idx_tab = hdl->sa_bonus_tab;
+	if (sa->sa_force_spill || hdl->sa_spill != NULL || idx_tab == NULL ||
+	    attr_type >= sa->sa_num_attrs ||
+	    !TOC_ATTR_PRESENT(idx_tab->sa_idx_tab[attr_type]))
+		goto out;
+
+	/* Checking for an existing spill must not read it from disk. */
+	dmu_buf_impl_t *db = (dmu_buf_impl_t *)hdl->sa_bonus;
+	DB_DNODE_ENTER(db);
+	dnode_t *dn = DB_DNODE(db);
+	rw_enter(&dn->dn_struct_rwlock, RW_READER);
+	int bonuslen = DN_SLOTS_TO_BONUSLEN(dn->dn_num_slots);
+	spill = dn->dn_have_spill;
+	rw_exit(&dn->dn_struct_rwlock);
+	DB_DNODE_EXIT(db);
+	if (spill)
+		goto out;
+
+	/* Match sa_find_sizes(): the header includes the first length. */
 	sa_hdr_phys_t *hdr = SA_GET_HDR(hdl, SA_BONUS);
-	sa_idx_tab_t *idx_tab = SA_IDX_TAB_GET(hdl, SA_BONUS);
-	int total_attr_len = 0;
 	int hdrsize = (SA_BONUSTYPE_FROM_DB(hdl->sa_bonus) == DMU_OT_ZNODE)
 	    ? 0 : sizeof (sa_hdr_phys_t);
-	int bonus_attr_count = idx_tab->sa_layout->lot_attr_count;
-	for (int i = 0, length_idx = 0; i < bonus_attr_count; ++i) {
-		total_attr_len = P2ROUNDUP(total_attr_len, 8);
-		sa_attr_type_t type = idx_tab->sa_layout->lot_attrs[i];
-		int reg_length = SA_REGISTERED_LEN(sa, type);
-		if (type == attr_type) {
-			VERIFY0(reg_length);
-			// length is stored as a uint16
-			hdrsize += 2;
-			total_attr_len += size;
-			length_idx++;
-		} else if (reg_length == 0) {
-			// length is stored as a uint16
-			hdrsize += 2;
-			total_attr_len += hdr->sa_lengths[length_idx];
-			length_idx++;
-		} else {
-			total_attr_len += reg_length;
+	int total = 0;
+	int var_count = 0;
+	sa_lot_t *layout = idx_tab->sa_layout;
+	for (int i = 0; i < layout->lot_attr_count; i++) {
+		sa_attr_type_t type = layout->lot_attrs[i];
+		total = P2ROUNDUP(total, 8);
+		total += (type == attr_type) ? size :
+		    SA_ATTR_LEN(sa, idx_tab, type, hdr);
+		if (SA_REGISTERED_LEN(sa, type) == 0 && ++var_count > 1) {
+			hdrsize += sizeof (uint16_t);
+			if (hdrsize + total >= bonuslen) {
+				spill = B_TRUE;
+				goto out;
+			}
 		}
 	}
-
-	int dnodesize;
-	dmu_object_dnsize_from_db(hdl->sa_bonus, &dnodesize);
-	int bonuslen = DN_BONUS_SIZE(dnodesize);
-	return (bonuslen <= total_attr_len + P2ROUNDUP(hdrsize, 8));
+	spill = (total + P2ROUNDUP(hdrsize, 8) > bonuslen);
+out:
+	mutex_exit(&hdl->sa_lock);
+	return (spill);
 }
 
 /*
@@ -1283,10 +1298,15 @@ sa_byteswap(sa_handle_t *hdl, sa_buf_type_t buftype)
 
 	db = SA_GET_DB(hdl, buftype);
 
-	if (buftype == SA_SPILL) {
+	/*
+	 * Acquire db_mtx to protect against concurrent access to the buffer
+	 * by dmu_objset_userquota_get_ids() while we perform byte-swapping.
+	 * We also need it for doing arc_release()/arc_buf_freeze().
+	 */
+	mutex_enter(&db->db_mtx);
+
+	if (buftype == SA_SPILL)
 		arc_release(db->db_buf, NULL);
-		arc_buf_thaw(db->db_buf);
-	}
 
 	sa_hdr_phys->sa_magic = BSWAP_32(sa_hdr_phys->sa_magic);
 	sa_hdr_phys->sa_layout_info = BSWAP_16(sa_hdr_phys->sa_layout_info);
@@ -1306,7 +1326,9 @@ sa_byteswap(sa_handle_t *hdl, sa_buf_type_t buftype)
 	    sa_byteswap_cb, NULL, hdl);
 
 	if (buftype == SA_SPILL)
-		arc_buf_freeze(((dmu_buf_impl_t *)hdl->sa_spill)->db_buf);
+		arc_buf_freeze(db->db_buf);
+
+	mutex_exit(&db->db_mtx);
 }
 
 static int

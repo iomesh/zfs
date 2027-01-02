@@ -370,7 +370,11 @@ extern void rw_enter(krwlock_t *rwlp, krw_t rw);
 extern int rw_tryenter(krwlock_t *rwlp, krw_t rw);
 extern int rw_tryupgrade(krwlock_t *rwlp);
 extern void rw_exit(krwlock_t *rwlp);
+#ifdef UZFS_COROUTINE
+extern void rw_downgrade(krwlock_t *rwlp);
+#else
 #define	rw_downgrade(rwlp) do { } while (0)
+#endif
 
 #define	CV_DEFAULT		0
 #define	CALLOUT_FLAG_ABSOLUTE	0x2

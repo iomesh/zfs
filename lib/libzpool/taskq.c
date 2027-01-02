@@ -102,7 +102,8 @@ taskq_dispatch_ent(taskq_t *tq, task_func_t func, void *arg, uint_t flag,
 	ASSERT(taskq_empty_ent(task));
 	task->func = func;
 	task->arg = arg;
-	taskq_ops.taskq_dispatch(tq, taskq_ent_func, task, flag);
+	taskq_ops.taskq_dispatch(tq, taskq_ent_func, task,
+	    flag | UZFS_TASKQ_NO_ID);
 }
 
 int

@@ -243,6 +243,7 @@ libuzfs_inode_handle_init(libuzfs_inode_handle_t *ihp,
 	sa_attr_type_t *attr_tbl = dhp->uzfs_attr_table;
 	ihp->ino = ino;
 	ihp->rc = 1;
+	rw_init(&ihp->attr_lock, NULL, RW_DEFAULT, NULL);
 	ihp->gen = gen;
 	ihp->is_data_inode = is_data_inode;
 
@@ -333,6 +334,7 @@ libuzfs_inode_handle_rele(libuzfs_inode_handle_t *ihp)
 		if (ihp->is_data_inode) {
 			zfs_rangelock_fini(&ihp->rl);
 		}
+		rw_destroy(&ihp->attr_lock);
 		umem_free(ihp, sizeof (libuzfs_inode_handle_t));
 	}
 
@@ -1171,6 +1173,7 @@ libuzfs_zpool_create(const char *zpool, const char *path)
 	nvlist_t *props = fnvlist_alloc();
 	fnvlist_add_uint64(props, zpool_prop_to_name(ZPOOL_PROP_FAILUREMODE),
 	    ZIO_FAILURE_MODE_PANIC);
+	fnvlist_add_uint64(props, "feature@lz4_compress", 0);
 	err = spa_create(zpool, nvroot, props, NULL, NULL);
 	fnvlist_free(props);
 	if (err) {
@@ -1387,6 +1390,7 @@ libuzfs_objset_create_cb(objset_t *os, void *arg, cred_t *cr, dmu_tx_t *tx)
 {
 	spa_feature_enable(os->os_spa, SPA_FEATURE_LARGE_BLOCKS, tx);
 	spa_feature_enable(os->os_spa, SPA_FEATURE_LARGE_DNODE, tx);
+	spa_feature_enable(os->os_spa, SPA_FEATURE_LZ4_COMPRESS, tx);
 
 	VERIFY0(zap_create_claim(os, MASTER_NODE_OBJ, DMU_OT_MASTER_NODE,
 	    DMU_OT_NONE, 0, tx));
@@ -1495,16 +1499,40 @@ libuzfs_dataset_open(const char *dsname, int *err, uint32_t dnodesize,
 
 	*err = libuzfs_dmu_objset_own(dsname, DMU_OST_ZFS, B_FALSE, B_TRUE,
 	    dhp, &os);
-	if (*err) {
-		umem_free(dhp, sizeof (libuzfs_dataset_handle_t));
-		return (NULL);
+	if (*err != 0)
+		goto fail;
+
+	/* Upgrade older pools once, before replay can write indirect blocks. */
+	if (!spa_feature_is_active(os->os_spa, SPA_FEATURE_LZ4_COMPRESS)) {
+		nvlist_t *props = fnvlist_alloc();
+		fnvlist_add_uint64(props, "feature@lz4_compress", 0);
+		*err = spa_prop_set(os->os_spa, props);
+		fnvlist_free(props);
+		if (*err != 0)
+			goto disown;
 	}
+
+	/* Disable data checksums before replay. Metadata stays checksummed. */
+	if (os->os_checksum != ZIO_CHECKSUM_OFF) {
+		*err = dsl_prop_set_int(dsname,
+		    zfs_prop_to_name(ZFS_PROP_CHECKSUM), ZPROP_SRC_LOCAL,
+		    ZIO_CHECKSUM_OFF);
+		if (*err != 0)
+			goto disown;
+	}
+	ASSERT3U(os->os_checksum, ==, ZIO_CHECKSUM_OFF);
 
 	os->os_spa->metrics = metrics;
 
 	libuzfs_dhp_init(dhp, os, dnodesize);
 
 	return (dhp);
+
+disown:
+	dmu_objset_disown(os, B_TRUE, dhp);
+fail:
+	umem_free(dhp, sizeof (libuzfs_dataset_handle_t));
+	return (NULL);
 }
 
 void
@@ -1602,6 +1630,13 @@ libuzfs_create_inode_with_type_impl(libuzfs_dataset_handle_t *dhp,
 
 	dnode_t *dn = NULL;
 	if (type == INODE_FILE || type == INODE_DATA_OBJ) {
+		int ibs = 0;
+		if (type == INODE_DATA_OBJ) {
+			/* For a power of two, highbit64(n) is log2(2 * n). */
+			ibs = highbit64(dhp->max_blksz);
+			ibs = MIN(MAX(ibs, DN_MIN_INDBLKSHIFT),
+			    DN_MAX_INDBLKSHIFT);
+		}
 		if (claiming) {
 			ASSERT(*obj != 0);
 			VERIFY0(dmu_object_claim_dnsize(os, *obj,
@@ -1611,11 +1646,12 @@ libuzfs_create_inode_with_type_impl(libuzfs_dataset_handle_t *dhp,
 		} else {
 			*obj = dmu_object_alloc_hold(os,
 			    DMU_OT_PLAIN_FILE_CONTENTS,
-			    0, 0, DMU_OT_SA,
+			    0, ibs, DMU_OT_SA,
 			    bonuslen, dnodesize, &dn, FTAG, tx);
 		}
 		if (type == INODE_DATA_OBJ) {
-			VERIFY0(dnode_set_blksz(dn, 0, 0, tx));
+			/* Claim uses the default indirect block size. */
+			VERIFY0(dnode_set_blksz(dn, 0, ibs, tx));
 			if (!claiming) {
 				libuzfs_log_create(dhp->zilog, tx, *obj);
 			}
@@ -1647,6 +1683,7 @@ libuzfs_create_inode_with_type_impl(libuzfs_dataset_handle_t *dhp,
 	ihp->dhp = dhp;
 	ihp->ino = *obj;
 	ihp->rc = 1;
+	rw_init(&ihp->attr_lock, NULL, RW_DEFAULT, NULL);
 	ihp->gen = gen;
 	ihp->is_data_inode = type == INODE_DATA_OBJ;
 	if (ihp->is_data_inode) {
@@ -1924,6 +1961,8 @@ libuzfs_object_list(libuzfs_dataset_handle_t *dhp)
 	return (i);
 }
 
+#define	UZFS_WRITE_BATCH_SIZE	(1ULL << 20)
+
 static inline int
 libuzfs_object_write_impl(libuzfs_inode_handle_t *ihp,
     uint64_t offset, struct iovec *iovs, int iov_cnt,
@@ -1958,8 +1997,15 @@ libuzfs_object_write_impl(libuzfs_inode_handle_t *ihp,
 	int err = 0;
 	while ((size = zfs_uio_resid(&uio)) > 0) {
 		offset = zfs_uio_offset(&uio);
-		uint64_t nwrite = MIN(size,
-		    max_blksz - P2PHASE(offset, max_blksz));
+		/* End non-final batches on a block boundary. */
+		uint64_t nwrite = size;
+		if (max_blksz > UZFS_WRITE_BATCH_SIZE ||
+		    ihp->u_blksz > max_blksz) {
+			nwrite = MIN(size, max_blksz - P2PHASE(offset, max_blksz));
+		} else if (size > UZFS_WRITE_BATCH_SIZE) {
+			nwrite = UZFS_WRITE_BATCH_SIZE - P2PHASE(offset, max_blksz);
+		}
+
 		dmu_tx_t *tx = dmu_tx_create(os);
 		dmu_tx_hold_sa(tx, ihp->sa_hdl, FALSE);
 		dmu_buf_impl_t *db = (dmu_buf_impl_t *)sa_get_db(ihp->sa_hdl);
@@ -2004,7 +2050,13 @@ libuzfs_object_write_impl(libuzfs_inode_handle_t *ihp,
 		gethrestime(&mtime);
 		VERIFY0(sa_bulk_update(ihp->sa_hdl, bulk, 2, tx));
 
-		libuzfs_log_write(ihp, offset, nwrite, sync, tx);
+		/* Keep one ZIL record per block, including copied writes. */
+		for (uint64_t i = 0; i < nwrite; ) {
+			uint64_t len = MIN(nwrite - i,
+			    max_blksz - P2PHASE(offset + i, max_blksz));
+			libuzfs_log_write(ihp, offset + i, len, sync, tx);
+			i += len;
+		}
 		dmu_tx_commit(tx);
 	}
 

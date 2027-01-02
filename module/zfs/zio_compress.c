@@ -114,12 +114,23 @@ zio_compress_select(spa_t *spa, enum zio_compress child,
 static int
 zio_compress_zeroed_cb(void *data, size_t len, void *private)
 {
+	static const unsigned char zeros[4096] = { 0 };
+	const unsigned char *p = data;
 	(void) private;
 
-	uint64_t *end = (uint64_t *)((char *)data + len);
-	for (uint64_t *word = (uint64_t *)data; word < end; word++)
-		if (*word != 0)
+	/* Keep the common nonzero first word cheap. */
+	if (len >= sizeof (uint64_t) &&
+	    memcmp(p, zeros, sizeof (uint64_t)) != 0)
+		return (1);
+
+	/* Let memcmp scan long zero runs, including partial ABD segments. */
+	while (len != 0) {
+		size_t n = MIN(len, sizeof (zeros));
+		if (memcmp(p, zeros, n) != 0)
 			return (1);
+		p += n;
+		len -= n;
+	}
 
 	return (0);
 }

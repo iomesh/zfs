@@ -148,8 +148,13 @@ libuzfs_object_get_attr(libuzfs_inode_handle_t *ihp,
 	sa_bulk_attr_t sa_attrs[UZFS_END];
 	int cnt = 0;
 	sa_attr_type_t *attr_tbl = ihp->dhp->uzfs_attr_table;
+
+	/* Keep the xattr ZAP alive while counting its blocks. */
+	rw_enter(&ihp->attr_lock, RW_READER);
 	libuzfs_get_object_size(ihp->sa_hdl, attr_tbl[UZFS_ZXATTR],
 	    &attr->blocks, &attr->blksize);
+	rw_exit(&ihp->attr_lock);
+
 	SA_ADD_BULK_ATTR(sa_attrs, cnt, attr_tbl[UZFS_GEN],
 	    NULL, &attr->gen, sizeof (attr->gen));
 	SA_ADD_BULK_ATTR(sa_attrs, cnt, attr_tbl[UZFS_SIZE],
@@ -164,7 +169,12 @@ libuzfs_inode_getattr(libuzfs_inode_handle_t *ihp,
     uzfs_inode_attr_t *attr, char *reserved, int *size)
 {
 	sa_attr_type_t *attr_tbl = ihp->dhp->uzfs_attr_table;
+
+	rw_enter(&ihp->attr_lock, RW_READER);
 	int err = sa_size(ihp->sa_hdl, attr_tbl[UZFS_RESERVED], size);
+	if (err == 0 && *size > libuzfs_get_max_reserved_len(ihp->sa_hdl)) {
+		err = ERANGE;
+	}
 	if (err == 0) {
 		sa_bulk_attr_t sa_attrs[UZFS_END];
 		int cnt = 0;
@@ -176,7 +186,7 @@ libuzfs_inode_getattr(libuzfs_inode_handle_t *ihp,
 		    (u_longlong_t *)&attr->blocks);
 		err = sa_bulk_lookup(ihp->sa_hdl, sa_attrs, cnt);
 	}
-
+	rw_exit(&ihp->attr_lock);
 	return (err);
 }
 
@@ -187,22 +197,26 @@ libuzfs_inode_setattr(libuzfs_inode_handle_t *ihp,
 	sa_handle_t *sa_hdl = ihp->sa_hdl;
 	objset_t *os = ihp->dhp->os;
 	ASSERT3U(size, <=, libuzfs_get_max_reserved_len(sa_hdl));
+
+	rw_enter(&ihp->attr_lock, RW_WRITER);
 	dmu_tx_t *tx = dmu_tx_create(os);
-	dmu_tx_hold_sa(tx, sa_hdl, B_FALSE);
+	sa_attr_type_t attr = ihp->dhp->uzfs_attr_table[UZFS_RESERVED];
+	dmu_tx_hold_sa(tx, sa_hdl, sa_attr_would_spill(sa_hdl, attr, size));
 	int err = 0;
 	if ((err = dmu_tx_assign(tx, TXG_WAIT)) != 0) {
 		dmu_tx_abort(tx);
+		rw_exit(&ihp->attr_lock);
 		return (err);
 	}
 
-	VERIFY0(sa_update(sa_hdl, ihp->dhp->uzfs_attr_table[UZFS_RESERVED],
-	    (void *)reserved, size, tx));
+	VERIFY0(sa_update(sa_hdl, attr, (void *)reserved, size, tx));
 
 	if (txg != NULL) {
 		*txg = tx->tx_txg;
 	}
 
 	dmu_tx_commit(tx);
+	rw_exit(&ihp->attr_lock);
 
 	return (0);
 }
@@ -376,8 +390,8 @@ libuzfs_log_kvattr_set(zilog_t *zilog, dmu_tx_t *tx, uint64_t obj,
 // be removed from hp area and inserted into normal sa space,
 // if normal sa space not enough, kv will be inserted into
 // an extra zap object
-int
-libuzfs_inode_set_kvattr(libuzfs_inode_handle_t *ihp,
+static int
+libuzfs_inode_set_kvattr_locked(libuzfs_inode_handle_t *ihp,
     const char *name, const char *value, uint64_t size,
     uint64_t *txg, uint32_t option)
 {
@@ -596,6 +610,18 @@ out_free_sa_data:
 	return (err);
 }
 
+int
+libuzfs_inode_set_kvattr(libuzfs_inode_handle_t *ihp,
+    const char *name, const char *value, uint64_t size,
+    uint64_t *txg, uint32_t option)
+{
+	rw_enter(&ihp->attr_lock, RW_WRITER);
+	int err = libuzfs_inode_set_kvattr_locked(ihp, name, value, size,
+	    txg, option);
+	rw_exit(&ihp->attr_lock);
+	return (err);
+}
+
 static ssize_t
 libuzfs_inode_get_kvattr_zap(sa_handle_t *sa_hdl, sa_attr_type_t *sa_tbl,
     const char *name, char *value, size_t size)
@@ -618,7 +644,9 @@ libuzfs_inode_get_kvattr_zap(sa_handle_t *sa_hdl, sa_attr_type_t *sa_tbl,
 	}
 
 	ASSERT(integer_size == 1);
-	ASSERT(integer_num <= size);
+	if (integer_num > size) {
+		return (-ERANGE);
+	}
 	err = zap_lookup(os, xattr_zap_obj, name, 1, size, value);
 	if (err != 0) {
 		return (-err);
@@ -660,6 +688,8 @@ libuzfs_inode_get_kvattr(libuzfs_inode_handle_t *ihp,
 {
 	sa_handle_t *sa_hdl = ihp->sa_hdl;
 	libuzfs_dataset_handle_t *dhp = ihp->dhp;
+
+	rw_enter(&ihp->attr_lock, RW_READER);
 	ssize_t rc = libuzfs_inode_get_kvattr_sa(sa_hdl, dhp->uzfs_attr_table,
 	    name, value, size, UZFS_XATTR_HIGH);
 
@@ -672,6 +702,7 @@ libuzfs_inode_get_kvattr(libuzfs_inode_handle_t *ihp,
 		}
 	}
 
+	rw_exit(&ihp->attr_lock);
 	return (rc);
 }
 
@@ -791,6 +822,8 @@ libuzfs_inode_remove_kvattr(libuzfs_inode_handle_t *ihp,
 	sa_handle_t *sa_hdl = ihp->sa_hdl;
 	libuzfs_dataset_handle_t *dhp = ihp->dhp;
 	sa_attr_type_t *sa_tbl = dhp->uzfs_attr_table;
+
+	rw_enter(&ihp->attr_lock, RW_WRITER);
 	int err = libuzfs_inode_remove_kvattr_from_sa(sa_hdl, sa_tbl, name,
 	    txg, UZFS_XATTR_HIGH, NULL);
 
@@ -803,6 +836,7 @@ libuzfs_inode_remove_kvattr(libuzfs_inode_handle_t *ihp,
 			    sa_tbl, name, txg);
 		}
 	}
+	rw_exit(&ihp->attr_lock);
 	return (err);
 }
 
@@ -815,6 +849,8 @@ libuzfs_new_kvattr_iterator(libuzfs_inode_handle_t *ihp, int *err)
 	    umem_zalloc(sizeof (libuzfs_kvattr_iterator_t), UMEM_NOFAIL);
 
 	sa_attr_type_t *sa_tbl = dhp->uzfs_attr_table;
+
+	rw_enter(&ihp->attr_lock, RW_READER);
 	*err = libuzfs_get_nvlist_from_handle(sa_tbl,
 	    &iter->kvattrs_in_sa, sa_hdl, UZFS_XATTR);
 	if (*err != 0) {
@@ -841,9 +877,11 @@ libuzfs_new_kvattr_iterator(libuzfs_inode_handle_t *ihp, int *err)
 	}
 	*err = 0;
 
+	rw_exit(&ihp->attr_lock);
 	return (iter);
 
 fail:
+	rw_exit(&ihp->attr_lock);
 	if (iter->kvattrs_in_sa != NULL) {
 		nvlist_free(iter->kvattrs_in_sa);
 	}
