@@ -1961,6 +1961,8 @@ libuzfs_object_list(libuzfs_dataset_handle_t *dhp)
 	return (i);
 }
 
+#define	UZFS_WRITE_BATCH_SIZE	(1ULL << 20)
+
 static inline int
 libuzfs_object_write_impl(libuzfs_inode_handle_t *ihp,
     uint64_t offset, struct iovec *iovs, int iov_cnt,
@@ -1995,8 +1997,15 @@ libuzfs_object_write_impl(libuzfs_inode_handle_t *ihp,
 	int err = 0;
 	while ((size = zfs_uio_resid(&uio)) > 0) {
 		offset = zfs_uio_offset(&uio);
-		uint64_t nwrite = MIN(size,
-		    max_blksz - P2PHASE(offset, max_blksz));
+		/* End non-final batches on a block boundary. */
+		uint64_t nwrite = size;
+		if (max_blksz > UZFS_WRITE_BATCH_SIZE ||
+		    ihp->u_blksz > max_blksz) {
+			nwrite = MIN(size, max_blksz - P2PHASE(offset, max_blksz));
+		} else if (size > UZFS_WRITE_BATCH_SIZE) {
+			nwrite = UZFS_WRITE_BATCH_SIZE - P2PHASE(offset, max_blksz);
+		}
+
 		dmu_tx_t *tx = dmu_tx_create(os);
 		dmu_tx_hold_sa(tx, ihp->sa_hdl, FALSE);
 		dmu_buf_impl_t *db = (dmu_buf_impl_t *)sa_get_db(ihp->sa_hdl);
@@ -2041,7 +2050,13 @@ libuzfs_object_write_impl(libuzfs_inode_handle_t *ihp,
 		gethrestime(&mtime);
 		VERIFY0(sa_bulk_update(ihp->sa_hdl, bulk, 2, tx));
 
-		libuzfs_log_write(ihp, offset, nwrite, sync, tx);
+		/* Keep one ZIL record per block, including copied writes. */
+		for (uint64_t i = 0; i < nwrite; ) {
+			uint64_t len = MIN(nwrite - i,
+			    max_blksz - P2PHASE(offset + i, max_blksz));
+			libuzfs_log_write(ihp, offset + i, len, sync, tx);
+			i += len;
+		}
 		dmu_tx_commit(tx);
 	}
 

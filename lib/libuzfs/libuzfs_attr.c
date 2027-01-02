@@ -200,7 +200,8 @@ libuzfs_inode_setattr(libuzfs_inode_handle_t *ihp,
 
 	rw_enter(&ihp->attr_lock, RW_WRITER);
 	dmu_tx_t *tx = dmu_tx_create(os);
-	dmu_tx_hold_sa(tx, sa_hdl, B_FALSE);
+	sa_attr_type_t attr = ihp->dhp->uzfs_attr_table[UZFS_RESERVED];
+	dmu_tx_hold_sa(tx, sa_hdl, sa_attr_would_spill(sa_hdl, attr, size));
 	int err = 0;
 	if ((err = dmu_tx_assign(tx, TXG_WAIT)) != 0) {
 		dmu_tx_abort(tx);
@@ -208,8 +209,7 @@ libuzfs_inode_setattr(libuzfs_inode_handle_t *ihp,
 		return (err);
 	}
 
-	VERIFY0(sa_update(sa_hdl, ihp->dhp->uzfs_attr_table[UZFS_RESERVED],
-	    (void *)reserved, size, tx));
+	VERIFY0(sa_update(sa_hdl, attr, (void *)reserved, size, tx));
 
 	if (txg != NULL) {
 		*txg = tx->tx_txg;
