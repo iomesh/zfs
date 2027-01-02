@@ -92,6 +92,8 @@ typedef void co_rw_lock_write_func_t(co_rwlock_t *);
 typedef int co_rw_lock_try_read_func_t(co_rwlock_t *);
 typedef int co_rw_lock_try_write_func_t(co_rwlock_t *);
 typedef void co_rw_lock_exit_func_t(co_rwlock_t *);
+typedef int co_rw_lock_try_upgrade_func_t(co_rwlock_t *);
+typedef void co_rw_lock_downgrade_func_t(co_rwlock_t *);
 
 typedef struct co_rwlock_ops {
 	co_rw_lock_read_held_func_t	*co_rw_lock_read_held;
@@ -103,6 +105,8 @@ typedef struct co_rwlock_ops {
 	co_rw_lock_try_read_func_t	*co_rw_lock_try_read;
 	co_rw_lock_try_write_func_t	*co_rw_lock_try_write;
 	co_rw_lock_exit_func_t		*co_rw_lock_exit;
+	co_rw_lock_try_upgrade_func_t	*co_rw_lock_try_upgrade;
+	co_rw_lock_downgrade_func_t	*co_rw_lock_downgrade;
 } co_rwlock_ops_t;
 
 typedef void aio_done_func_t(void *, int64_t);

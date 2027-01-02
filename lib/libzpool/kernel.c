@@ -616,8 +616,20 @@ zone_get_hostid(void *zonep)
 int
 rw_tryupgrade(krwlock_t *rwlp)
 {
+#ifdef UZFS_COROUTINE
+	return (co_rwlock_ops.co_rw_lock_try_upgrade(rwlp) == 0);
+#else
 	return (0);
+#endif
 }
+
+#ifdef UZFS_COROUTINE
+void
+rw_downgrade(krwlock_t *rwlp)
+{
+	co_rwlock_ops.co_rw_lock_downgrade(rwlp);
+}
+#endif
 
 /*
  * =========================================================================
